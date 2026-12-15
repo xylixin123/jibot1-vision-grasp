@@ -1,20 +1,19 @@
 """项目主入口的第 1 步：打开一次摄像头并循环读取画面。"""
 
 from pathlib import Path
+import time
 
 import cv2
+from board_detection import confirm_board
 from drawing import draw_targets
-from target_coordinates import (
-    filter_locations_inside_board,
-    filtered_targets_to_workspace_mm,
+from shared_memory_output import SharedMemoryPublisher
+from vision_pipeline import VisionFrameResult, VisionPipeline
+from workspace_calibration import (
+    BLOCK_HEIGHT_MM,
+    PIXEL_TO_WORKSPACE_MATRIX,
 )
-from workspace_calibration import PIXEL_TO_WORKSPACE_MATRIX
 from yolo_adapter import YoloSegmenter
 from yolo_errors import YoloAdapterError
-from yolo_postprocess import (
-    filter_candidates_above_threshold,
-    parse_yolo_segmentation_output,
-)
 
 # 第 1 步固定使用 0 号摄像头。
 CAMERA_INDEX = 0
@@ -32,17 +31,19 @@ MODEL_PATH = (
 # 再次临时降低阈值，仅用于观察这些方块是否进入候选结果。
 TARGET_CONFIDENCE_THRESHOLD = 0.05
 
-# 临时的黑色板范围，覆盖整个图片；后续替换为真实毫米角点。
-BOARD_CORNERS_MM = [
-    [-1_000_000.0, -1_000_000.0],
-    [1_000_000.0, -1_000_000.0],
-    [1_000_000.0, 1_000_000.0],
-    [-1_000_000.0, 1_000_000.0],
-]
-
-
 def main() -> int:
-    """打开一次摄像头，循环读取并显示画面。"""
+    """启动摄像头、黑板确认、视觉流水线和共享内存发布。
+
+    返回:
+        正常退出返回 0；摄像头、黑板、模型或通信失败返回非零值。
+
+    执行顺序:
+        1. 打开并读取摄像头。
+        2. 启动阶段确认黑板四角。
+        3. 加载 YOLO，创建视觉流水线。
+        4. 每帧并行检测并发布最新目标。
+        5. 退出时关闭线程、共享内存和摄像头。
+    """
 
     # Windows 下使用 DSHOW，和项目现有摄像头代码保持一致。
     camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
@@ -54,11 +55,39 @@ def main() -> int:
     print(f"CAMERA={CAMERA_INDEX}")
     print("STATUS=READING")
 
+    pipeline = None
+    publisher = None
     try:
+        # 黑板固定在抓取期间不移动，因此只在启动阶段检测一次。
+        print("STATUS=BOARD_DETECTION")
+        board = confirm_board(camera)
+        if board is None:
+            print("STATUS=ERROR")
+            print("ERROR=无法稳定确认黑色工作板范围")
+            return 1
+        print(
+            "BOARD_SIZE_MM="
+            f"{board.width_mm:.1f}x{board.height_mm:.1f}"
+        )
+
         # 模型在进入图片循环前只加载一次。
         segmenter = YoloSegmenter(MODEL_PATH)
         segmenter.load()
         print("STATUS=MODEL_LOADED")
+
+        # 两个检测线程在进入循环前创建，并在整个运行期间复用。
+        pipeline = VisionPipeline(
+            segmenter=segmenter,
+            confidence_threshold=TARGET_CONFIDENCE_THRESHOLD,
+            transform_matrix=PIXEL_TO_WORKSPACE_MATRIX,
+            board_corners_mm=board.corners_mm,
+            block_height_mm=BLOCK_HEIGHT_MM,
+        )
+        publisher = SharedMemoryPublisher()
+        print(f"SHARED_MEMORY={publisher.memory_name}")
+        print("STATUS=RUNNING")
+
+        frame_id = 0
 
         # 所有画面共用同一个摄像头对象，不会每次重新打开摄像头。
         while True:
@@ -68,42 +97,49 @@ def main() -> int:
                 print("ERROR=摄像头读取失败")
                 return 1
 
-            # 取得原图宽高，后续计算框中心时需要用到。
-            height, width = frame.shape[:2]
-
-            # 每一帧都调用同一个模型执行检测。
-            raw_outputs = segmenter.infer(frame)
-
-            # 每一帧都把检测输出拆成框、类别分数和掩码数据。
-            parsed_output = parse_yolo_segmentation_output(
-                raw_outputs[0],
-                raw_outputs[1],
+            frame_id += 1
+            timestamp_ns = time.time_ns()
+            result = pipeline.process_frame(
+                frame,
+                frame_id,
+                timestamp_ns,
             )
+            publisher.publish(result)
 
-            # 每一帧筛选全部达到阈值的目标。
-            filtered_targets = filter_candidates_above_threshold(
-                parsed_output,
-                TARGET_CONFIDENCE_THRESHOLD,
+            # 绘制合并后的结果，并突出显示最终选中的颜色目标。
+            display_frame = draw_targets(
+                frame,
+                _to_draw_locations(result),
             )
-
-            # 把全部筛选结果一次性交给坐标转换接口。
-            locations = filtered_targets_to_workspace_mm(
-                filtered_targets,
-                segmenter.image_size,
-                width,
-                height,
-                PIXEL_TO_WORKSPACE_MATRIX,
-            )
-
-            # 临时范围覆盖全部目标，真实板角点确认后再替换。
-            final_locations = filter_locations_inside_board(
-                locations,
-                BOARD_CORNERS_MM,
-            )
-
-
-            # 在画面副本上绘制最终目标，不修改原始检测画面。
-            display_frame = draw_targets(frame, final_locations)
+            if result.selected_target is None:
+                cv2.putText(
+                    display_frame,
+                    "NO COLOR TARGET",
+                    (20, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 0, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+            else:
+                workspace_x, workspace_y, workspace_z = (
+                    result.workspace_position_mm
+                )
+                cv2.putText(
+                    display_frame,
+                    (
+                        f"SELECTED={result.selected_target.label} "
+                        f"XYZ=({workspace_x:.1f},{workspace_y:.1f},"
+                        f"{workspace_z:.1f})mm"
+                    ),
+                    (20, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (0, 255, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
 
             # 显示带目标框和真实坐标的实时画面。
             cv2.imshow("Workspace Camera", display_frame)
@@ -116,15 +152,50 @@ def main() -> int:
         print("STATUS=YOLO_ERROR")
         print(f"ERROR={exc}")
         return 1
+    except (RuntimeError, ValueError) as exc:
+        # 视觉线程、坐标换算或共享内存发生错误时停止运行。
+        print("STATUS=ERROR")
+        print(f"ERROR={exc}")
+        return 1
     except KeyboardInterrupt:
         # 按 Ctrl+C 也能正常结束。
         print("STATUS=STOPPED")
     finally:
         # 无论怎样退出，都释放摄像头并关闭显示窗口。
+        if pipeline is not None:
+            pipeline.close()
+        if publisher is not None:
+            publisher.close()
         camera.release()
         cv2.destroyAllWindows()
 
     return 0
+
+
+# ---------------------------------------------------------------------------
+# 以下为内部辅助函数。
+# ---------------------------------------------------------------------------
+
+
+def _to_draw_locations(
+    result: VisionFrameResult,
+) -> list[dict[str, object]]:
+    """把统一目标转换为现有绘图函数需要的数据。"""
+
+    return [
+        {
+            "class_id": target.label,
+            "confidence": (
+                target.confidence
+                if target.confidence is not None
+                else 1.0
+            ),
+            "pixel_box": target.pixel_box,
+            "pixel_center": target.pixel_center,
+            "workspace_mm": target.workspace_mm,
+        }
+        for target in result.merged_targets
+    ]
 
 
 if __name__ == "__main__":

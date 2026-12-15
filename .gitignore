@@ -4,9 +4,18 @@
 # 保留 .gitignore 本身。
 !.gitignore
 
-# 只允许 Git 进入并管理 src 目录。
+# 允许 Git 管理 Python 源码、C++ 源码、进度文档和依赖清单。
 !src/
 !src/**
+!cpp/
+!cpp/**
+!docs/
+!docs/**
+!requirements/
+!requirements/**
+
+# 不提交编译产物；assets 中的模型与图片体积较大，继续忽略。
+*.exe
 
 # src 内仍然排除缓存、字节码和禁止提交的临时图片。
 __pycache__/
