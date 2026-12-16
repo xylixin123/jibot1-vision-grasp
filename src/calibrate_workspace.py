@@ -148,6 +148,12 @@ def main() -> int:
         default=BOARD_HEIGHT_MM,
         help="黑板实际高度，单位毫米",
     )
+    parser.add_argument(
+        "--origin-corner",
+        choices=("bottom-right", "top-left"),
+        default="bottom-right",
+        help="工作平面坐标原点在画面的哪一角；默认右下角（画面转 180°）",
+    )
     args = parser.parse_args()
 
     frame, source = capture_frame(args.image)
@@ -202,15 +208,29 @@ def main() -> int:
         print("注意：在容差内但偏差已超过 5 mm，坐标会悄悄偏移，建议重标。")
 
     # 用四个角点和黑板真实尺寸计算新矩阵。
-    workspace_corners = np.array(
-        [
-            [0.0, 0.0],
-            [args.board_width, 0.0],
-            [args.board_width, args.board_height],
-            [0.0, args.board_height],
-        ],
-        dtype=np.float32,
-    )
+    # 摄像头画面相对物理方向转 180°：原点在画面右下角，X 向左，Y 向上。
+    width_mm = args.board_width
+    height_mm = args.board_height
+    if args.origin_corner == "bottom-right":
+        workspace_corners = np.array(
+            [
+                [width_mm, height_mm],  # 画面左上
+                [0.0, height_mm],       # 画面右上
+                [0.0, 0.0],             # 画面右下 = 原点
+                [width_mm, 0.0],        # 画面左下
+            ],
+            dtype=np.float32,
+        )
+    else:
+        workspace_corners = np.array(
+            [
+                [0.0, 0.0],             # 画面左上 = 原点
+                [width_mm, 0.0],        # 画面右上
+                [width_mm, height_mm],  # 画面右下
+                [0.0, height_mm],       # 画面左下
+            ],
+            dtype=np.float32,
+        )
     new_matrix = calculate_mapping(corners_px, workspace_corners)
 
     print("NEW_MATRIX_BEGIN")

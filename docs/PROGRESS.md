@@ -111,10 +111,21 @@ STM32 固件负责执行前的最终限位检查和舵机驱动。
   - 底座用 `atan(x / y)` 而非 `atan2`，`y <= 0` 时存在除零和象限错误。
 - 待确认：四个连杆值之和为 480，与实物 `438 mm` 尺度不符；因正逆解都对输入
   坐标乘 10，角度闭环不受影响，但“超出臂展”的实际边界可能相差 10 倍。
-- 尚未实现：工作平面到基座的平移/旋转、关节限位、舵机 PWM 映射校验。
-- 仍缺的输入：六轴方向与零位、连杆与工具中心偏移、基座与工作板的关系、
-  各关节角度范围与舵机位置映射、抓取末端姿态要求。
-- 构建方式未固定，目前为手工编译，未建立 CMake 或 Visual Studio 工程。
+- 2026-12-15 用户决定：连杆尺寸继续按官方数据（`110/105/75/190`），不改成实测值；
+  用户实测肩高 8 cm 与官方 `L0=110` 不一致，暂按官方数据，待真机确认。
+- 基座位置：用户给出 X=17 cm、Y=-9 cm；该值按旧约定（画面左上角为原点）读，
+  换成 180° 新约定后为 `(170, 350) mm`（X=17 cm、Y=35 cm），待用户确认是哪种约定。
+- 基座正前方方向 θ 需等机械臂通电连接后确认，当前不猜测，保持参数化处理。
+- 新增 `cpp/workspace_transform.hpp`、`cpp/workspace_transform.cpp`、
+  `cpp/test_workspace_transform.cpp`：黑板坐标(mm) → 基座坐标(cm)，
+  公式 `p_B = R(-θ)·(p_W - origin)`，origin/θ 作为参数，无默认测量值。
+  实跑 `test_workspace_transform.exe` 8 项全部通过。
+- 尚未实现：把 origin/θ 填成实测值并接入串口链路、关节限位、舵机 PWM 映射校验。
+- 仍缺的输入：六轴方向与零位、连杆与工具中心偏移、基座朝向 θ、关节角度范围与
+  舵机位置映射、抓取末端姿态要求。
+- 本机实际可用 `g++ 16.2.0`（WinGet mingw64）和 `cmake`，临时编译命令：
+  `g++ -std=c++17 -Wall -Wextra cpp/workspace_transform.cpp cpp/test_workspace_transform.cpp -o cpp/test_workspace_transform.exe`
+  （尚未建立 CMake 工程）。
 
 ### 2026-12-14 回归复测（R0–R2）
 
@@ -161,9 +172,102 @@ STM32 固件负责执行前的最终限位检查和舵机驱动。
   坐标 `(228.08, 178.18, 30.00) mm`，黑板检测 `340.00×260.00 mm`。
 - `src/main.py` 启动复测：`BOARD_SIZE_MM=340.3x259.5` → `MODEL_LOADED` →
   `SHARED_MEMORY` → `STATUS=RUNNING`，20 秒内持续运行（由测试主动结束）。
+- 2026-12-15 改为启动时现场标定：新增 `matrix_from_board_corners`；
+  `confirm_board` 用确认到的中位四角现场生成矩阵，`main.py` 计算
+  `transform_matrix` 后整次运行复用；`PIXEL_TO_WORKSPACE_MATRIX` 常量仅作
+  离线检查与默认兜底。冒烟测试新增“现场标定”项（含角点平移缩放模拟），
+  共 10 项全部通过。
 - 遗留风险：当前矩阵对应黑板平面，方块顶面高 30 mm，斜视下顶面中心视差
   估算可达约 10 mm（画面中心）。需用卷尺抽检蓝方块坐标；若偏差明显，
   改用顶面 4 个实测点标定。
+- 2026-12-15 清掉启动确认残留的旧矩阵依赖：`detect_board(image, transform_matrix=None)`
+  默认不传矩阵，只按像素域形状筛选（面积占比、凸四边形、角点不贴画面边界、
+  像素宽高比 1.0~1.6、填充率≥0.60），再用本次候选四角现场生成矩阵，
+  不再按默认尺寸 ±60 mm 拒绝候选；`_score` 改为像素域宽高比修正；
+  `_build_detection` 新增 `check_size` 开关，`confirm_board` 与其他现场路径关闭
+  尺寸筛选，显式传入矩阵时仍保留尺寸校验供离线诊断。
+- 冒烟测试新增“位移缩放确认”（新画面缩 0.7 倍居中灰底）：旧矩阵路径
+  `detect_board(canvas, PIXEL_TO_WORKSPACE_MATRIX)` 返回 `None`，
+  `confirm_board` 确认成功、四角偏差 1.62 px、现场标定误差 0.000 mm；
+  冒烟测试共 11 项全部通过。
+- 2026-12-15 实现接口 A 的 Python 发送端：新增 `src/json_output.py`
+  （`build_vision_record`、`format_vision_line`、`JsonTcpPublisher`），
+  向 `127.0.0.1:5600` 按行发 UTF-8 JSON，默认限频 15 Hz；无目标时发
+  `valid=false`，`source/color/workspace_mm/pixel` 为 null；只发最新帧不排队；
+  连接或发送失败不抛异常，下一次 `publish` 自动重连。
+  `src/main.py` 把 `SharedMemoryPublisher` 换成 `JsonTcpPublisher`，
+  启动打印改为 `JSON_TCP=127.0.0.1:5600`。
+- 冒烟测试新增“JSON 输出”项（无服务端时不报错；假服务端收到有效和无效
+  各一行，检查 v/seq/timestamp_ns/frame_id/valid/source/color/workspace_mm/pixel），
+  共 12 项全部通过。C++ 侧 TCP 监听接收端尚未实现。
+
+### 2026-12-16 Python 直控机械臂（逆解 + 串口 JSON）
+
+- 把 `cpp/workspace_transform.cpp` 与 `cpp/kinematics.cpp` 移植为 Python：
+  - 新增 `src/arm_kinematics.py`：`workspace_to_base`（黑板 mm → 基座 cm）、
+    `inverse_kinematics`（返回 `IkResult`，错误码与 C++ 一致）、
+    `forward_kinematics`、`build_move_command`、`format_command_line`；
+    连杆默认 `110/105/75/190` cm，夹爪俯仰角默认 `-45°`；
+    `BASE_TRANSFORM` 原点 `(170, 350) mm`，`theta` 暂用 0（待接机械臂实测）。
+  - 新增 `src/arm_serial.py`：`ArmSerialLink` 按接口 B 走串口 115200 按行 JSON，
+    校验应答 `ack == seq` 且 `status == "ok"`，超时/非法/拒绝均抛 `ArmSerialError`。
+  - 新增 `src/arm_commander.py`：`ArmCommander` 把视觉目标 → 基座坐标 → 逆解 →
+    串口 move 命令，默认限频 0.5 s。
+  - `src/main.py` 接入：启动时打开 `ARM_SERIAL_PORT="COM5"`，失败打印
+    `ARM_SERIAL=UNAVAILABLE` 并继续视觉；每帧有目标时发命令，逆解失败打印
+    `ARM_IK_ERROR`。已安装 pyserial 3.5。
+- 接口 B 的 `j` 为 C++ 的 `servo_angle`（底座、肩-90°、肘、腕），与 `pwm` 一一对应。
+- 冒烟测试新增“机械臂逆解”（FK→IK 4 组闭环最大误差 0.000°，错误码 1/2 与 C++ 一致）
+  和“机械臂串口”（假串口校验 JSON 行与应答、异常应答报错、限频），共 13 项通过。
+- 已知差异：C++ 的腕关节 `-90°` float32 浮点边界误判在 Python float64 下不复现。
+- 注意：`theta` 实测前默认 0，板内目标可能因朝向相反逆解失败（`ARM_IK_ERROR`）；
+  接上机械臂后需实测朝向并更新 `BASE_TRANSFORM`。
+- 用户确认 Python 逆解可用后，已删除 `cpp/` 全部文件
+  （kinematics / workspace_transform 源码、测试和 exe），C++ 逆解与坐标变换不再保留。
+- 2026-12-16 删除 Python 与 C++ 的通信代码：删除 `src/json_output.py`（TCP JSON 发送）
+  和 `src/shared_memory_output.py`（共享内存）；`src/main.py` 不再向 C++ 发布，
+  只在有目标时经逆解直接通过串口发给机械臂。冒烟测试移除“JSON 输出”项，
+  共 12 项全部通过。接口 A 协议段落仅作历史记录。
+- 2026-12-16 实测机械臂串口：机械臂控制器是 CH340 的 `COM6`（`COM5` 是另一个 USB 串口）。
+  固件不认 JSON，只认总线舵机原生命令 `#IDP位置T时间!`（控制器把收到的命令原样回显）。
+  实测舵机 ID：000 底座、001 肩、002 肘、003 腕/钩爪（自下而上）。
+- 2026-12-16 发送端改为原生命令：`arm_kinematics.build_native_commands` 生成 4 段
+  `#000PxxxxTxxxx!`；`ArmSerialLink.send_command/send_commands` 逐段发送并等回显
+  （一次连发 4 段会漏回显；打开串口后等 0.4 s 并清启动信息）；`arm_commander`
+  改用逐段发送；`main.py` 的 `ARM_SERIAL_PORT` 改为 `COM6`。
+  实测：`#000P2000T1000!` 底座明显转动约 90°；逐段 4 段发送 0.11 s 全部回显正常。
+- 用户已删除 `src/test_r0_r2_smoke.py`，当前没有自动测试文件。
+- 2026-12-16 实测修正与抓取流程：
+  - 底座 PWM 方向实测与公式相反，`inverse_kinematics` 的底座 PWM 改为
+    `1500 + 2000*角度/270`；`BASE_TRANSFORM.theta` 由 110.0 改为 112.1
+    （底座 PWM 997 垂直正对工作区域，约 -67.9°）。
+  - 新增 5 号舵机控制钩爪：PWM 越小张得越大，`1100` 大张、`1700` 合拢、
+    `1800` 完全合拢；1–5 号可用 `#IDPRAD!` 回读，0 号无回读数据。
+  - 重新打开 COM6 串口会重启控制器并把各舵机复位到约 1500；整套动作需在
+    同一次串口会话内连续发送。
+  - `src/arm_commander.py` 新增 `grab_and_place`：张开钩爪(1100) -> 垂直
+    朝向工作区域复位(997/1500/1500/1500) -> 移动到目标 -> 合拢(1700) ->
+    抬起(肩1450/肘2200) -> 默认朝向复位(全1500) -> 放低(肩1615/肘2376/
+    腕1150) -> 张开钩爪(1100)。
+  - `src/main.py` 改为按 `g` 键触发一次完整抓取流程（原每帧自动 publish
+    已移除）；假串口验证命令序列 20 段正确。真机夹取高度/位置仍偏高偏左，
+    红块会被碰动但未被夹起，抓取点需继续校正。
+  - `src/main.py` 增加自动抓取：检测到目标即自动执行一次完整抓取，
+    抓完后需画面无目标才允许下一次自动抓取；`g` 键仍可手动触发。
+  - `src/board_detection.py` 的 `OPEN_KERNEL_SIZE` 由 `(31, 31)` 改为
+    `(41, 41)`（现场夹具支脚变宽到约 37 px，31 的核切不断）。
+  - 抓取精度补偿：`arm_commander` 增加 `GRASP_OFFSET_MM = (6.0, -33.0, -40.0)`
+    （视觉坐标 → 实际抓取点）；实测红块在 `(100.7, 202.1) mm` 时补偿后逆解
+    为 `(1139, 1335, 2410, 1500)`，合拢 1700 并抬起后红块被成功夹起。
+    后续按用户要求抓取 Z 向上提 1.5 cm，补偿改为 `(6.0, -33.0, -25.0)`。
+    俯仰角回退顺序改为先试 `-55°`，再 `-50° / -60° / -65°`。
+  - `main.py` 启动前丢弃 15 帧预热摄像头，避免前几帧偏暗导致黑板确认失败。
+  - 自动抓取改为按红、蓝、绿、黄依次连续抓取四个方块：记录已尝试的
+    (颜色, X, Y)（30 mm 内视为同一目标），画面无颜色目标时清空记录；
+    抓取后丢弃 8 帧积压旧帧。实测 100 秒内四块全部被抓离画面。
+  - 机械臂串口改为在黑板确认前打开（控制器复位到垂直默认姿态，
+    避免停在画面里遮挡黑板）；`board_detection` 的 `OPEN_KERNEL_SIZE`
+    再改为 `(51, 51)`（夹具支脚宽到 44–47 px）。
 
 ## JSON 通信协议
 
@@ -203,6 +307,9 @@ STM32 固件负责执行前的最终限位检查和舵机驱动。
 ## 坐标与定位约定
 
 - 相机坐标、工作平面坐标和机械臂基座坐标必须分别命名，不能混用。
+- 工作板坐标系（2026-12-15 起，摄像头画面相对物理方向转 180°）：
+  原点在画面右下角，X 轴沿 34 cm 边向画面左，Y 轴沿 26 cm 边向画面上；
+  因此画面左上角是 `(340, 260)`、右上角是 `(0, 260)`、左下角是 `(340, 0)`。
 - 第一版通过标定点建立“图片像素 → 工作平面坐标”映射，
   用颜色区域中心作为抓取点近似值。
 - 颜色中心只表示目标与已知工作平面的对应点，不代表方块的真实三维质心。
@@ -253,20 +360,19 @@ STM32 固件负责执行前的最终限位检查和舵机驱动。
 - 历史测试文件已不存在：`src/test_p1_3_regression.py`、`src/test_r0_baseline.py`、
   `src/test_board_detection.py`、`src/test_vision_pipeline.py`、
   `src/test_shared_memory_output.py`；现已由临时冒烟测试
-  `src/test_r0_r2_smoke.py`（9 项）覆盖主要链路，细粒度用例仍未恢复。
-- JSON 通道尚未实现：`src/main.py` 仍在调用共享内存发布器，
-  接口 A 的 TCP 发送端和接口 B 的串口收发端都没有代码。
+  `src/test_r0_r2_smoke.py`（11 项）覆盖主要链路，细粒度用例仍未恢复。
+- 通信：Python 与 C++ 的通信代码（`src/json_output.py`、`src/shared_memory_output.py`）
+  已删除；Python 现在只通过串口（COM6）向机械臂控制器发送总线舵机原生命令
+  `#IDP位置T时间!`（`src/arm_serial.py`、`src/arm_commander.py`）。
 - `assets/` 中的模型与图片体积较大，仍不进版本控制。
 
 ## 下一步
 
-1. 新增 `src/json_output.py`（TCP 客户端，按行发送视觉 JSON）+ 测试，
-   通过后替换 `src/main.py` 中的共享内存发布调用。
-2. 实现 C++ 串口 JSON 收发：超时、非法行丢弃、ACK 校验、急停。
-3. 补齐 R2 的三个测试文件，恢复 R1/R2 的可复现性。
-4. R3 收尾：基座坐标变换、关节限位、PWM 映射校验，并确认连杆单位。
-5. 确认 Windows C++ 编译器，把 `cpp/` 固定为 CMake 或 Visual Studio 工程。
-6. 用卷尺抽检蓝方块坐标；若顶面视差明显，改为顶面 4 点标定。
+1. 连接机械臂（COM5），实测基座朝向 `theta` 并更新 `BASE_TRANSFORM`，
+   跑通串口 JSON 控制；确认 `j`/`pwm` 语义与舵机实际响应。
+2. 补齐 R2 的三个测试文件，恢复 R1/R2 的可复现性。
+3. R3 收尾：关节限位、PWM 映射校验，并确认连杆单位。
+4. 用卷尺抽检蓝方块坐标；若顶面视差明显，改为顶面 4 点标定。
 
 ## 决策记录
 

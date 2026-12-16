@@ -11,7 +11,7 @@ import numpy as np
 from workspace_calibration import (
     BOARD_HEIGHT_MM,
     BOARD_WIDTH_MM,
-    PIXEL_TO_WORKSPACE_MATRIX,
+    matrix_from_board_corners,
 )
 from workspace_mapping import pixel_to_workspace_mm
 
@@ -46,7 +46,7 @@ class BoardDetection:
 
 def detect_board(
     image: np.ndarray,
-    transform_matrix: np.ndarray = PIXEL_TO_WORKSPACE_MATRIX,
+    transform_matrix: np.ndarray | None = None,
 ) -> BoardDetection | None:
     """从一帧 BGR 图片中检测黑色工作板。
 
@@ -54,10 +54,13 @@ def detect_board(
         image:
             OpenCV 的 H×W×3 uint8 BGR 图片。
         transform_matrix:
-            像素坐标到工作平面毫米坐标的 3×3 变换矩阵。
+            可选的像素坐标到工作平面毫米坐标的 3×3 变换矩阵。
+            不传时只在像素域按形状筛选，并用本次检出的四角现场生成矩阵，
+            全程不参考历史标定，也不按默认尺寸拒绝候选；
+            传入时按该矩阵换算，并校验估算出的黑板尺寸。
 
     返回:
-        找到尺寸合理的黑板时返回 BoardDetection；
+        找到可靠黑板时返回候选得分最高的 BoardDetection；
         没有可靠候选时返回 None。
 
     异常:
@@ -68,7 +71,7 @@ def detect_board(
     hsv_image = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     image_height, image_width = image.shape[:2]
 
-    best_detection = None
+    best_corners = None
     best_score = -1.0
     for mask in _dark_masks(hsv_image):
         contours, _ = cv2.findContours(
@@ -86,16 +89,24 @@ def detect_board(
                 continue
 
             corners_pixel, base_score = candidate
-            detection = _build_detection(corners_pixel, transform_matrix)
-            if detection is None:
-                continue
-
-            score = _score(detection, base_score)
+            score = _score(corners_pixel, base_score)
             if score > best_score:
                 best_score = score
-                best_detection = detection
+                best_corners = corners_pixel
 
-    return best_detection
+    if best_corners is None:
+        return None
+
+    if transform_matrix is not None:
+        return _build_detection(best_corners, transform_matrix)
+
+    # 现场标定：矩阵只由本次检出的四角生成，板在画面里的大小不再受限。
+    live_matrix = matrix_from_board_corners(best_corners)
+    return _build_detection(
+        best_corners,
+        live_matrix,
+        check_size=False,
+    )
 
 
 def confirm_board(
@@ -150,7 +161,15 @@ def confirm_board(
     if float(np.max(distances)) > max_corner_error_px:
         return None
 
-    return _build_detection(median_corners, PIXEL_TO_WORKSPACE_MATRIX)
+    # 用本次启动确认到的四角现场计算矩阵，本次运行内复用。
+    # 矩阵由这组四角自身生成，换算结果恒为名义尺寸，不再做尺寸筛选，
+    # 避免黑板在画面里位置/大小变化大时被默认尺寸误拒。
+    live_matrix = matrix_from_board_corners(median_corners)
+    return _build_detection(
+        median_corners,
+        live_matrix,
+        check_size=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +179,9 @@ def confirm_board(
 # 多组阈值覆盖不同光照下的黑色工作板。
 DARK_REGION_RANGES = ((50, 110), (70, 120), (90, 130))
 MORPH_KERNEL_SIZE = (15, 15)
+# 开运算核：切断画面边缘夹具、线缆等细长暗物体与黑板之间的窄连接，
+# 避免它们并进黑板轮廓导致角点贴边而被判为无效。
+OPEN_KERNEL_SIZE = (51, 51)
 
 # 提取真实四边形顶点时依次尝试的近似精度比例。
 QUAD_EPSILON_RATIOS = (0.02, 0.03, 0.04, 0.05)
@@ -193,12 +215,14 @@ def _dark_masks(hsv_image: np.ndarray) -> Iterator[np.ndarray]:
     """生成不同光照条件下的黑色区域掩码。"""
 
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, MORPH_KERNEL_SIZE)
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, OPEN_KERNEL_SIZE)
     for saturation_min, value_max in DARK_REGION_RANGES:
         lower = np.array((0, saturation_min, 0), dtype=np.uint8)
         upper = np.array((179, 255, value_max), dtype=np.uint8)
         mask = cv2.inRange(hsv_image, lower, upper)
         # 闭运算连接黑板纹理和反光造成的细小断裂。
-        yield cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        yield cv2.morphologyEx(closed, cv2.MORPH_OPEN, open_kernel)
 
     # 自适应阈值：处理反光条纹把暗部割成多条、固定阈值连不成整块，
     # 以及低饱和度黑色材料被饱和度下限排除的情况。
@@ -209,7 +233,8 @@ def _dark_masks(hsv_image: np.ndarray) -> Iterator[np.ndarray]:
         255,
         cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU,
     )
-    yield cv2.morphologyEx(adaptive, cv2.MORPH_CLOSE, kernel)
+    closed = cv2.morphologyEx(adaptive, cv2.MORPH_CLOSE, kernel)
+    yield cv2.morphologyEx(closed, cv2.MORPH_OPEN, open_kernel)
 
 
 def _order_corners(points: np.ndarray) -> np.ndarray:
@@ -228,8 +253,16 @@ def _order_corners(points: np.ndarray) -> np.ndarray:
 def _build_detection(
     corners_pixel: np.ndarray,
     transform_matrix: np.ndarray,
+    *,
+    check_size: bool = True,
 ) -> BoardDetection | None:
-    """转换四角，并检查估算出的黑板尺寸。"""
+    """转换四角，并按需检查估算出的黑板尺寸。
+
+    参数:
+        check_size:
+            为 True 时，换算出的宽高与默认板尺寸之差不得超过容差；
+            矩阵由这组四角自身现场生成时应传 False。
+    """
 
     ordered_pixels = _order_corners(corners_pixel)
     converted = pixel_to_workspace_mm(transform_matrix, ordered_pixels)
@@ -242,10 +275,11 @@ def _build_detection(
     width_mm = float((top + bottom) / 2.0)
     height_mm = float((left + right) / 2.0)
 
-    if abs(width_mm - BOARD_WIDTH_MM) > BOARD_SIZE_TOLERANCE_MM:
-        return None
-    if abs(height_mm - BOARD_HEIGHT_MM) > BOARD_SIZE_TOLERANCE_MM:
-        return None
+    if check_size:
+        if abs(width_mm - BOARD_WIDTH_MM) > BOARD_SIZE_TOLERANCE_MM:
+            return None
+        if abs(height_mm - BOARD_HEIGHT_MM) > BOARD_SIZE_TOLERANCE_MM:
+            return None
 
     return BoardDetection(
         corners_pixel=tuple(
@@ -334,16 +368,6 @@ def _contour_candidate(
 ) -> tuple[np.ndarray, float] | None:
     """检查轮廓是否像黑板，并返回四边形角点和基础得分。"""
 
-    # 碰到画面边界的黑色区域四角不完整，不能当作整块黑板。
-    left, top, width, height = cv2.boundingRect(contour)
-    if (
-        left <= 0
-        or top <= 0
-        or left + width >= image_width
-        or top + height >= image_height
-    ):
-        return None
-
     contour_area = float(cv2.contourArea(contour))
     area_ratio = contour_area / (float(image_width) * float(image_height))
     if not MIN_AREA_RATIO <= area_ratio <= MAX_AREA_RATIO:
@@ -354,6 +378,16 @@ def _contour_candidate(
         return None
 
     ordered = _order_corners(_refine_quad(contour, corners))
+
+    # 任一角点贴到或超出画面边界时四角不完整，不能当作整块黑板。
+    # 按细化后的四边形角点判断，避免外接框和粗近似被附近物体带偏。
+    if (
+        np.any(ordered[:, 0] <= 1.0)
+        or np.any(ordered[:, 1] <= 1.0)
+        or np.any(ordered[:, 0] >= image_width - 2.0)
+        or np.any(ordered[:, 1] >= image_height - 2.0)
+    ):
+        return None
     top = float(np.linalg.norm(ordered[1] - ordered[0]))
     bottom = float(np.linalg.norm(ordered[2] - ordered[3]))
     left = float(np.linalg.norm(ordered[3] - ordered[0]))
@@ -378,13 +412,23 @@ def _contour_candidate(
 
 
 def _score(
-    detection: BoardDetection,
+    corners_pixel: np.ndarray,
     base_score: float,
 ) -> float:
-    """用宽高比误差修正候选得分。"""
+    """用像素四角的宽高比误差修正候选得分。
 
+    只在像素域比较，不依赖任何历史标定矩阵。
+    """
+    top = float(np.linalg.norm(corners_pixel[1] - corners_pixel[0]))
+    bottom = float(np.linalg.norm(corners_pixel[2] - corners_pixel[3]))
+    left = float(np.linalg.norm(corners_pixel[3] - corners_pixel[0]))
+    right = float(np.linalg.norm(corners_pixel[2] - corners_pixel[1]))
+    width = (top + bottom) / 2.0
+    height = (left + right) / 2.0
+    if width <= 0.0 or height <= 0.0:
+        return base_score
+    aspect_ratio = max(width, height) / min(width, height)
     aspect_error = abs(
-        detection.width_mm / detection.height_mm
-        - BOARD_WIDTH_MM / BOARD_HEIGHT_MM
+        aspect_ratio - BOARD_WIDTH_MM / BOARD_HEIGHT_MM
     )
     return base_score - aspect_error * 0.1
