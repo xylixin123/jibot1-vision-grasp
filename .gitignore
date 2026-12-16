@@ -1,23 +1,16 @@
-# 默认忽略项目中的所有内容。
-*
-
-# 保留 .gitignore 本身。
-!.gitignore
-
-# 允许 Git 管理 Python 源码、C++ 源码、进度文档和依赖清单。
-!src/
-!src/**
-!cpp/
-!cpp/**
-!docs/
-!docs/**
-!requirements/
-!requirements/**
-
-# 不提交编译产物；assets 中的模型与图片体积较大，继续忽略。
-*.exe
-
-# src 内仍然排除缓存、字节码和禁止提交的临时图片。
+# 环境与缓存
+.venv/
 __pycache__/
 *.py[cod]
+.tmp-bootstrap/
+
+# 编译产物
+*.exe
+
+# 大体积资源（模型、数据集）：不提交，获取方式见 README
+assets/
+outputs/
+
+# 工具脚手架与临时文件
+VIBE_CODING_TOOLKIT/
 tmp_frame_*.png
