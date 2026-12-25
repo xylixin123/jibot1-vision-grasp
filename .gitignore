@@ -1,5 +1,6 @@
 # 环境与缓存
 .venv/
+.env
 __pycache__/
 *.py[cod]
 .tmp-bootstrap/
@@ -10,6 +11,11 @@ __pycache__/
 # 大体积资源（模型、数据集）：不提交，获取方式见 README
 assets/
 outputs/
+dataset/
+
+# 运行时日志（重要日志手动复制到 docs/eval/ 归档后再提交）
+logs/
+*.log
 
 # 工具脚手架与临时文件
 VIBE_CODING_TOOLKIT/

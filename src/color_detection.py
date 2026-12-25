@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from workspace_mapping import pixel_to_workspace_mm
+
 
 __all__ = [
     "DetectedColor",
@@ -28,20 +30,34 @@ class DetectedColor:
             外接框，格式为 (左, 上, 右, 下)，单位是像素。
         area:
             颜色轮廓面积，单位是平方像素。
+        angle_deg:
+            方块在工作板坐标系下的朝向角（度），归一化到 [-45, 45)。
+            未提供坐标变换矩阵时为图像坐标系角度。
+        pixel_corners:
+            按真实工作板坐标回投到图像的旋转框四个角点，用于在画面上
+            画出有方向的方块框，而不是正立外接矩形。
     """
 
     color: str
     pixel_center: tuple[float, float]
     pixel_box: tuple[int, int, int, int]
     area: int
+    angle_deg: float = 0.0
+    pixel_corners: tuple[tuple[float, float], ...] = ()
 
 
-def detect_color_targets(image: np.ndarray) -> list[DetectedColor]:
+def detect_color_targets(
+    image: np.ndarray,
+    transform_matrix: np.ndarray | None = None,
+) -> list[DetectedColor]:
     """检测图片中的四色方块。
 
     参数:
         image:
             OpenCV 的 H×W×3 uint8 BGR 图片。
+        transform_matrix:
+            可选的 3×3 像素→工作板毫米坐标变换矩阵；
+            提供后会先把方块轮廓映射到工作板坐标系再计算真实朝向。
 
     返回:
         按红、蓝、绿、黄排列的有效颜色目标。
@@ -57,7 +73,9 @@ def detect_color_targets(image: np.ndarray) -> list[DetectedColor]:
 
     targets = []
     for color in COLOR_PRIORITY:
-        target = _find_color_target(hsv_image, color, image_area)
+        target = _find_color_target(
+            hsv_image, color, image_area, transform_matrix
+        )
         if target is not None:
             targets.append(target)
     return targets
@@ -193,10 +211,53 @@ def _is_valid_block_contour(
     return contour_area / float(width * height) >= MIN_FILL_RATIO
 
 
+def _oriented_angle_from_rect(rect: tuple) -> float:
+    """把 cv2.minAreaRect 的角度归一化为长边方向角 [-45, 45)。"""
+
+    (_, (width, height), angle) = rect
+    angle = float(angle)
+    if width < height:
+        angle += 90.0
+    return ((angle + 45.0) % 90.0) - 45.0
+
+
+def _block_geometry(
+    contour: np.ndarray,
+    transform_matrix: np.ndarray | None,
+) -> tuple[float, tuple[tuple[float, float], ...]]:
+    """计算方块真实朝向角，并把工作板旋转框四角回投到图像坐标。"""
+
+    hull = cv2.convexHull(contour).reshape(-1, 2).astype(np.float32)
+    if transform_matrix is not None:
+        board_points = pixel_to_workspace_mm(
+            transform_matrix, hull
+        ).astype(np.float32)
+        board_rect = cv2.minAreaRect(board_points)
+        angle_deg = _oriented_angle_from_rect(board_rect)
+        board_corners = cv2.boxPoints(board_rect).astype(np.float32)
+        inverse_matrix = np.linalg.inv(
+            np.asarray(transform_matrix, dtype=np.float64)
+        ).astype(np.float32)
+        image_corners = pixel_to_workspace_mm(
+            inverse_matrix, board_corners.reshape(-1, 2)
+        )
+        corners = tuple(
+            (float(x), float(y)) for x, y in image_corners
+        )
+        return angle_deg, corners
+
+    image_rect = cv2.minAreaRect(hull)
+    angle_deg = _oriented_angle_from_rect(image_rect)
+    image_corners = cv2.boxPoints(image_rect).astype(np.float64)
+    corners = tuple((float(x), float(y)) for x, y in image_corners)
+    return angle_deg, corners
+
+
 def _find_color_target(
     hsv_image: np.ndarray,
     color: str,
     image_area: int,
+    transform_matrix: np.ndarray | None = None,
 ) -> DetectedColor | None:
     """查找指定颜色中面积最大的有效方块。"""
 
@@ -223,10 +284,13 @@ def _find_color_target(
 
     center_x = float(moments["m10"] / moments["m00"])
     center_y = float(moments["m01"] / moments["m00"])
+    angle_deg, pixel_corners = _block_geometry(contour, transform_matrix)
     left, top, width, height = cv2.boundingRect(contour)
     return DetectedColor(
         color=color,
         pixel_center=(center_x, center_y),
         pixel_box=(int(left), int(top), int(left + width), int(top + height)),
         area=int(round(contour_area)),
+        angle_deg=angle_deg,
+        pixel_corners=pixel_corners,
     )

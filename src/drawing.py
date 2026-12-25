@@ -21,27 +21,44 @@ def draw_targets(
         class_id = location["class_id"]
         confidence = location["confidence"]
 
-        # 画目标矩形框，使用绿色表示最终保留的目标。
-        left, top = int(x1), int(y1)
-        right, bottom = int(x2), int(y2)
-        cv2.rectangle(
-            display_frame,
-            (left, top),
-            (right, bottom),
-            (0, 255, 0),
-            2,
-        )
+        # 优先画出按真实工作板坐标回投得到的旋转框；
+        # 没有旋转框数据时（例如 YOLO 目标）退回正立外接框。
+        corners = _drawable_corners(location.get("pixel_corners"))
+        if corners is not None:
+            cv2.polylines(
+                display_frame,
+                [corners.reshape(-1, 1, 2)],
+                True,
+                (0, 255, 0),
+                2,
+                cv2.LINE_AA,
+            )
+            left = int(corners[:, 0].min())
+            top = int(corners[:, 1].min())
+        else:
+            left, top = int(x1), int(y1)
+            right, bottom = int(x2), int(y2)
+            cv2.rectangle(
+                display_frame,
+                (left, top),
+                (right, bottom),
+                (0, 255, 0),
+                2,
+            )
 
         # 在框中心画一个红点。
         center = (int(center_u), int(center_v))
         cv2.circle(display_frame, center, 5, (0, 0, 255), -1)
 
-        # 在框上方显示类别、置信度和真实毫米坐标。
+        # 在框上方显示类别、置信度、真实毫米坐标和真实朝向角。
         label = (
             f"CLASS={class_id} "
             f"CONF={confidence:.2f} "
             f"XY=({workspace_x:.1f},{workspace_y:.1f})mm"
         )
+        angle_deg = location.get("angle_deg")
+        if isinstance(angle_deg, (int, float)):
+            label += f" ANGLE={float(angle_deg):.1f}deg"
         cv2.putText(
             display_frame,
             label,
@@ -54,3 +71,16 @@ def draw_targets(
         )
 
     return display_frame
+
+
+def _drawable_corners(pixel_corners: object) -> np.ndarray | None:
+    """把旋转框四角转换为可绘制的整数坐标；无效时返回 None。"""
+    if not isinstance(pixel_corners, (list, tuple)) or len(pixel_corners) != 4:
+        return None
+    try:
+        corners = np.asarray(pixel_corners, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
+        return None
+    return np.round(corners).astype(np.int32)

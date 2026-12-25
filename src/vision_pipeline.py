@@ -46,6 +46,10 @@ class VisionTarget:
     # 这两项用于确认 YOLO 和颜色结果来自同一帧。
     frame_id: int
     timestamp_ns: int
+    # 方块在工作板坐标系下的朝向角（度），归一化到 [-45, 45)。
+    angle_deg: float = 0.0
+    # 按真实工作板旋转框回投到图像的四个角点，供绘制有方向的框。
+    pixel_corners: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,7 +308,9 @@ class VisionPipeline:
         return _SourceResult(
             frame_id=frame_id,
             timestamp_ns=timestamp_ns,
-            color_targets=detect_color_targets(frame),
+            color_targets=detect_color_targets(
+                frame, self._transform_matrix
+            ),
         )
 
     def _yolo_locations(
@@ -366,6 +372,8 @@ class VisionPipeline:
                         float(workspace_point[1]),
                     ),
                     "area": target.area,
+                    "angle_deg": float(target.angle_deg),
+                    "pixel_corners": target.pixel_corners,
                 }
             )
         return locations
@@ -391,6 +399,10 @@ class VisionPipeline:
                 area=int(location["area"]),
                 frame_id=frame_id,
                 timestamp_ns=timestamp_ns,
+                angle_deg=float(location.get("angle_deg", 0.0)),
+                pixel_corners=tuple(
+                    location.get("pixel_corners", ()) or ()
+                ),
             )
             for location in locations
         ]

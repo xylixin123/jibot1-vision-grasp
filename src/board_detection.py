@@ -11,6 +11,8 @@ import numpy as np
 from workspace_calibration import (
     BOARD_HEIGHT_MM,
     BOARD_WIDTH_MM,
+    EXPECTED_CORNERS_MM,
+    VALIDATION_CORNER_PIXELS,
     matrix_from_board_corners,
 )
 from workspace_mapping import pixel_to_workspace_mm
@@ -20,6 +22,7 @@ __all__ = [
     "BoardDetection",
     "detect_board",
     "confirm_board",
+    "static_board",
 ]
 
 
@@ -42,6 +45,20 @@ class BoardDetection:
     corners_mm: tuple[tuple[float, float], ...]
     width_mm: float
     height_mm: float
+
+
+def static_board() -> BoardDetection:
+    """无黑板时使用的固定工作区标定，不再依赖现场检测黑板。"""
+    return BoardDetection(
+        corners_pixel=tuple(
+            (float(x), float(y)) for x, y in VALIDATION_CORNER_PIXELS
+        ),
+        corners_mm=tuple(
+            (float(x), float(y)) for x, y in EXPECTED_CORNERS_MM
+        ),
+        width_mm=float(BOARD_WIDTH_MM),
+        height_mm=float(BOARD_HEIGHT_MM),
+    )
 
 
 def detect_board(

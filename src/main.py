@@ -7,7 +7,7 @@ import time
 import cv2
 from arm_commander import ArmCommander
 from arm_serial import ArmSerialError, ArmSerialLink
-from board_detection import confirm_board
+from board_detection import static_board
 from drawing import draw_targets
 from vision_pipeline import VisionFrameResult, VisionPipeline
 from workspace_calibration import (
@@ -89,11 +89,9 @@ def main() -> int:
             time.sleep(0.03)
         # 黑板固定在抓取期间不移动，因此只在启动阶段检测一次。
         print("STATUS=BOARD_DETECTION")
-        board = confirm_board(camera)
-        if board is None:
-            print("STATUS=ERROR")
-            print("ERROR=无法稳定确认黑色工作板范围")
-            return 1
+        # 无黑板模式固定使用静态标定，避免把黑色机械臂误识别成黑板。
+        board = static_board()
+        print("BOARD_SOURCE=STATIC")
         print(
             "BOARD_SIZE_MM="
             f"{board.width_mm:.1f}x{board.height_mm:.1f}"
@@ -320,6 +318,8 @@ def _to_draw_locations(
             "pixel_box": target.pixel_box,
             "pixel_center": target.pixel_center,
             "workspace_mm": target.workspace_mm,
+            "angle_deg": target.angle_deg,
+            "pixel_corners": target.pixel_corners,
         }
         for target in result.merged_targets
     ]

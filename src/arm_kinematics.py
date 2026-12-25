@@ -152,13 +152,9 @@ def inverse_kinematics(
     y = y_cm * 10.0
     z = z_cm * 10.0
 
-    # 第 1 步：底座旋转。沿用 C++ 的 atan(x/y)，y == 0 时等价于 ±90°。
-    if x == 0.0:
-        theta6 = 0.0
-    elif y == 0.0:
-        theta6 = 90.0 if x > 0.0 else -90.0
-    else:
-        theta6 = math.degrees(math.atan(x / y))
+    # 第 1 步：底座旋转。用 atan2(x, y) 保留象限：目标在基座 y < 0 区域时
+    # atan(x/y) 会差 180° 导致底座转向相反方向。
+    theta6 = math.degrees(math.atan2(x, y))
 
     # 第 2 步：由末端姿态 Alpha 反推腕关节位置。
     y = math.hypot(x, y)
